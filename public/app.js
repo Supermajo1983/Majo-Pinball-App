@@ -52,17 +52,21 @@ function kiHtml(name) {
   return `<h3>KI Recherche</h3><p><b>Rulesheet:</b></p>${ul(k.rules)}<p><b>Strategie:</b></p>${ul(k.strategy)}<p class="muted">Quelle: ${rich(k.source)}</p>`;
 }
 
-function showGame(name, fromList) {
+function gameBody(name, tag = 'h2') {
   const g = findGame(name);
   const list = (a) => '<ul>' + a.map((x) => `<li>${esc(x)}</li>`).join('') + '</ul>';
-  const back = fromList ? '<button class="back" data-back="1">← Zurück zur Geräteliste</button>' : '';
-  $('#detail').innerHTML = `${back}<h2>${esc(g ? g.name : cleanName(name))}</h2>
+  return `<${tag}>${esc(g ? g.name : cleanName(name))}</${tag}>
     <div class="muted">${g ? esc(g.maker + ' · ' + g.year) : ''}</div>
     <div id="notes" data-name="${esc(name)}">${notesHtml(name)}</div>
     ${kiHtml(name)}
     ${g ? `<h3>Tipps</h3>${list(g.tips)}<h3>Turnierstrategie</h3>${list(g.strategy)}` : '<p class="warn">Für dieses Gerät sind noch keine recherchierten Tipps hinterlegt.</p>'}
     ${proHtml(g ? g.name : name)}
     ${g && g.sources.length ? '<p class="muted">Quellen: ' + g.sources.map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener" style="color:#facc15">${esc(new URL(u).hostname)}</a>`).join(' · ') + '</p>' : ''}`;
+}
+
+function showGame(name, fromList) {
+  const back = fromList ? '<button class="back" data-back="1">← Zurück zum Turnier</button>' : '';
+  $('#detail').innerHTML = back + gameBody(name);
   $('#modal').hidden = false;
   $('#modal').scrollTop = 0;
 }
@@ -101,7 +105,7 @@ function applyState(s) {
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === s.tab));
   ['tournaments', 'games', 'majo'].forEach((id) => { $('#' + id).hidden = id !== s.tab; });
   if (!s.modal) { $('#modal').hidden = true; return; }
-  if (s.modal === 'arenas') showArenas(s.tid); else showGame(s.name, s.tid != null);
+  if (s.modal === 'arenas') showArenas(s.tid, s.sub, s.who); else showGame(s.name, s.tid != null);
 }
 function nav(patch) {
   const s = { tab: cur.tab, ...patch };
@@ -112,9 +116,10 @@ window.addEventListener('popstate', (e) => applyState(e.state || { tab: 'tournam
 history.replaceState(cur, '');
 
 // --- Flipper-Liste ---
+const byName = (a, b) => cleanName(a).localeCompare(cleanName(b), 'de', { sensitivity: 'base' });
 function renderGames() {
   const q = norm($('#search').value);
-  const items = window.GAMES.filter((g) => !q || norm(g.name + ' ' + g.aliases.join(' ')).includes(q));
+  const items = window.GAMES.filter((g) => !q || norm(g.name + ' ' + g.aliases.join(' ')).includes(q)).sort((a, b) => byName(a.name, b.name));
   $('#gList').innerHTML = items.map((g) => `<div class="item click" data-g="${esc(g.name)}"><b>${esc(g.name)}</b> <span class="muted">${esc(g.maker)} · ${g.year}</span></div>`).join('')
     || '<p class="muted">Nichts gefunden.</p>';
 }
@@ -146,7 +151,7 @@ async function loadDetail(t, uid = selected && selected.userId) {
       mpGet(`tournaments/${t.tournamentId}?includePlayers=true&includeArenas=true`),
       t._s === 'soon' ? null : mpGet(`tournaments/${t.tournamentId}/standings`).catch(() => null),
     ]);
-    const full = { ...t, ...d, _s: t._s, _place: uid != null ? window.MPU.placement(st, d && d.players, uid) : null };
+    const full = { ...t, ...d, _s: t._s, _standings: st, _place: uid != null ? window.MPU.placement(st, d && d.players, uid) : null };
     if (t._s === 'done' && !t._stale) detailCache.set(ck, full);
     return full;
   } catch { return t; }
@@ -178,13 +183,13 @@ async function loadTournaments() {
 
 const LABEL = { live: ['LIVE', 'live'], soon: ['geplant', ''], done: ['abgeschlossen', ''] };
 
-const tcard = (t) => {
+const tcard = (t, who = selected && selected.userId) => {
   const [txt, cls] = t._stale ? ['nicht gestartet', ''] : LABEL[t._s];
   const place = t._place ? `<div><b class="${window.MPU.placeClass(t._place.position, t._place.total)}">${t._s === 'live' ? 'Aktuell ' : ''}Platz ${t._place.position}</b> <span class="muted">von ${t._place.total}</span></div>` : '';
   const n = (t.arenas || []).length;
-  return `<div class="item click" data-t="${esc(t.tournamentId)}"><b>${esc(t.name)}</b> <span class="tag ${cls}">${txt}</span>
+  return `<div class="item click" data-t="${esc(t.tournamentId)}" data-who="${esc(who ?? '')}"><b>${esc(t.name)}</b> <span class="tag ${cls}">${txt}</span>
   <div class="muted">${esc(t.startUtc ? new Date(t.startUtc).toLocaleString('de-DE') : '')}</div>${place}
-  <div class="muted">${n ? n + ' Flipper – antippen für die Liste' : 'Keine Geräte hinterlegt'}</div></div>`;
+  <div class="muted">${n ? n + ' Flipper' : 'Keine Geräte hinterlegt'} – antippen für Details</div></div>`;
 };
 
 function renderTournaments() {
@@ -201,20 +206,136 @@ function renderTournaments() {
   }).join('') + (doneCount >= completedLimit ? '<button id="more">Mehr abgeschlossene Turniere</button>' : '');
 }
 
-function showArenas(id) {
-  const t = tournaments.concat(majoList, majoPast).find((x) => String(x.tournamentId) === String(id));
-  if (!t) return;
-  const arenas = t.arenas || [];
-  $('#detail').innerHTML = `<h2>${esc(t.name)}</h2><div class="muted">${arenas.length} Flipper – antippen für Tipps &amp; Strategie</div>`
+// --- Turnier-Detail mit Reitern ---
+// Marcos laufende/geplante Turniere: Player, aktuelle Runde, Flipper. Abgeschlossene: Flipper, Standings.
+const ifpaRank = new Map(); // userId -> Weltranglistenplatz (null = keiner), fehlt = noch nicht geladen
+const roundData = new Map(); // tournamentId -> { rounds, games, standings, t }
+let h2hData = null;
+let h2hAt = 0;
+const loading = new Set();
+
+const isMajo = (who) => majoUser && String(who) === String(majoUser.userId);
+const findTour = (id, who) => (isMajo(who) ? majoLive.concat(majoList, majoPast, tournaments) : tournaments.concat(majoLive, majoList, majoPast))
+  .find((x) => String(x.tournamentId) === String(id));
+
+// Laedt etwas im Hintergrund und zeichnet danach den offenen Reiter neu.
+function bg(key, fn) {
+  if (loading.has(key)) return;
+  loading.add(key);
+  fn().catch(() => {}).finally(() => { loading.delete(key); if (cur.modal === 'arenas' && !$('#nRules')) showArenas(cur.tid, cur.sub, cur.who, true); });
+}
+
+function needRanks(players) {
+  const ids = players.map(window.MPU.pkey).filter((k) => k.startsWith('u:')).map((k) => k.slice(2)).filter((u) => !ifpaRank.has(u));
+  if (!ids.length) return;
+  bg('ranks', async () => {
+    // Je 4 gleichzeitig; der Server merkt sich die Antworten 6 Stunden.
+    for (let i = 0; i < ids.length; i += 4) {
+      await Promise.all(ids.slice(i, i + 4).map(async (u) => {
+        try { const j = await mpGet(`users/${u}?includeIfpa=1`); ifpaRank.set(u, (j && j.ifpa && j.ifpa.rank) || null); } catch { ifpaRank.set(u, null); }
+      }));
+    }
+  });
+}
+
+function needH2h() {
+  if (!majoUser || (h2hData && h2hData.ready && !h2hData.building && Date.now() - h2hAt < 60000)) return;
+  if (h2hData && Date.now() - h2hAt < 10000) return;
+  bg('h2h', async () => {
+    const r = await fetch('/api/h2h/' + majoUser.userId, { cache: 'no-store' });
+    if (r.ok) { h2hData = await r.json(); h2hAt = Date.now(); }
+  });
+}
+
+const rankOf = (p) => { const k = window.MPU.pkey(p); return k.startsWith('u:') ? ifpaRank.get(k.slice(2)) : null; };
+const rankTxt = (p) => { const k = window.MPU.pkey(p); const r = rankOf(p); return r ? `WR #${r}` : k.startsWith('u:') && !ifpaRank.has(k.slice(2)) ? 'WR …' : 'WR –'; };
+function h2hTxt(p) {
+  if (isMajo(window.MPU.pkey(p).slice(2))) return '';
+  if (!h2hData) return '<span class="muted">Direkter Vergleich: lade …</span>';
+  const r = h2hData.records && h2hData.records[window.MPU.pkey(p)];
+  const wip = h2hData.ready ? '' : ` <span class="muted">(berechne, ${h2hData.tournaments} von ${h2hData.total ?? '?'} Turnieren)</span>`;
+  if (!r) return `<span class="muted">Noch kein direktes Duell mit Marco</span>${wip}`;
+  return `Marco ${r[0]} : ${r[1]}${r[2] ? ` <span class="muted">(${r[2]} unentschieden)</span>` : ''} <span class="muted">Siege : Niederlagen</span>${wip}`;
+}
+
+function playersTab(t) {
+  const ps = (t.players || []).slice();
+  if (!ps.length) return '<p class="muted">Keine Teilnehmer hinterlegt.</p>';
+  needRanks(ps);
+  needH2h();
+  ps.sort((a, b) => (rankOf(a) || Infinity) - (rankOf(b) || Infinity) || byName(a.name, b.name));
+  return `<div class="muted">${ps.length} Teilnehmer, sortiert nach Weltranglistenplatz (WR, IFPA)</div>` + ps.map((p) => {
+    const me = isMajo(window.MPU.pkey(p).slice(2));
+    return `<div class="item${me ? ' me' : ''}"><b>${esc(p.name)}</b> <span class="tag">${rankTxt(p)}</span><div>${h2hTxt(p)}</div></div>`;
+  }).join('');
+}
+
+function roundTab(t, who) {
+  if (t._s !== 'live') return '<p class="muted">Das Turnier hat noch nicht begonnen. Die aktuelle Runde erscheint hier, sobald es läuft.</p>';
+  const d = roundData.get(String(t.tournamentId));
+  if (!d || Date.now() - d.t > 10000) {
+    bg('round:' + t.tournamentId, async () => {
+      const [rounds, games, standings] = await Promise.all([mpGet(`tournaments/${t.tournamentId}/rounds`), mpGet(`tournaments/${t.tournamentId}/games`), mpGet(`tournaments/${t.tournamentId}/standings`).catch(() => null)]);
+      roundData.set(String(t.tournamentId), { rounds, games, standings, t: Date.now() });
+    });
+  }
+  if (!d) return '<p class="muted">Lade aktuelle Runde …</p>';
+  const players = t.players || [];
+  const me = players.find((p) => String(p.claimedBy ?? p.userId) === String(who));
+  const round = window.MPU.currentRound(d.rounds);
+  if (!me || !round) return '<p class="muted">Noch keine Runde ausgelost.</p>';
+  const game = (d.games || []).find((g) => String(g.roundId) === String(round.roundId) && (g.playerIds || []).includes(me.playerId));
+  const title = `<h3>${'Runde ' + esc(round.index != null ? round.index + 1 : round.name)}${round.status === 'completed' ? ' <span class="tag">abgeschlossen</span>' : ''}</h3>`;
+  if (!game) return title + '<p class="muted">Marco hat in dieser Runde kein Spiel (Freilos oder noch nicht ausgelost).</p>';
+  const pos = new Map((d.standings || []).map((s) => [s.playerId, s.position]));
+  const total = (d.standings || []).length;
+  const opps = game.playerIds.filter((id) => id !== me.playerId).map((id) => players.find((p) => p.playerId === id)).filter(Boolean);
+  needRanks(opps);
+  needH2h();
+  const arena = (t.arenas || []).find((a) => String(a.arenaId) === String(game.arenaId)) || game.arena;
+  return title + (game.status === 'completed' ? '<p class="muted">Spiel ist bereits beendet.</p>' : '')
+    + `<p><b>Gegner</b></p>`
+    + (opps.map((p) => `<div class="item"><b>${esc(p.name)}</b> <span class="tag">${pos.get(p.playerId) ? `Standings ${pos.get(p.playerId)}${total ? ' von ' + total : ''}` : 'Standings –'}</span> <span class="tag">${rankTxt(p)}</span><div>${h2hTxt(p)}</div></div>`).join('') || '<p class="muted">Kein Gegner eingetragen.</p>')
+    + (arena ? `<div class="round-game"><p><b>Gerät</b></p>${gameBody(arena.name, 'h3')}</div>` : '<p class="muted">Gerät noch nicht zugeteilt.</p>');
+}
+
+function standingsTab(t, who) {
+  const st = (t._standings || []).slice().sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9));
+  if (!st.length) return '<p class="muted">Keine Abschlusstabelle verfügbar.</p>';
+  const byId = new Map((t.players || []).map((p) => [p.playerId, p]));
+  return st.map((s) => {
+    const p = byId.get(s.playerId) || {};
+    const me = who && String(p.claimedBy ?? p.userId) === String(who);
+    return `<div class="item${me ? ' me' : ''}"><b class="${window.MPU.placeClass(s.position, st.length)}">${esc(s.position)}.</b> ${esc(p.name || s.name || '?')}${s.points != null ? ` <span class="muted">${esc(s.points)} Pkt.</span>` : ''}</div>`;
+  }).join('');
+}
+
+function arenasTab(t) {
+  const arenas = (t.arenas || []).slice().sort((a, b) => byName(a.name, b.name));
+  return `<div class="muted">${arenas.length} Flipper – antippen für Tipps &amp; Strategie</div>`
     + (arenas.map((a) => `<div class="item click" data-g="${esc(a.name)}"><b>${esc(cleanName(a.name))}</b>${hasNote(a.name) ? ' <span class="tag">✎ Notiz</span>' : ''}${findGame(a.name) || window.MPU.matchGame(window.KI_RESEARCH, a.name) ? '' : ' <span class="muted">(keine recherchierten Tipps)</span>'}</div>`).join('')
       || '<p class="muted">Keine Geräte hinterlegt.</p>');
+}
+
+function showArenas(id, sub, who, keepScroll) {
+  const t = findTour(id, who);
+  if (!t) return;
+  const tabs = t._s === 'done' ? [['games', 'Flipper'], ['standings', 'Standings']]
+    : isMajo(who) ? [['players', 'Player'], ['round', 'aktuelle Runde'], ['games', 'Flipper']] : [];
+  if (!tabs.some(([k]) => k === sub)) sub = tabs.length ? tabs[0][0] : 'games';
+  const body = { games: arenasTab, players: playersTab, round: roundTab, standings: standingsTab }[sub](t, who);
+  const top = $('#modal').scrollTop;
+  $('#detail').innerHTML = `<h2>${esc(t.name)}</h2>`
+    + (tabs.length ? '<nav class="subtabs">' + tabs.map(([k, l]) => `<button data-sub="${k}" class="${k === sub ? 'active' : ''}">${l}</button>`).join('') + '</nav>' : '')
+    + body;
   $('#modal').hidden = false;
-  $('#modal').scrollTop = 0;
+  $('#modal').scrollTop = keepScroll ? top : 0;
 }
 
 // --- Majo: kommende und letzte 5 Turniere von Marco Siemund ---
 let majoList = [];
 let majoPast = [];
+let majoLive = [];
 let majoUser = JSON.parse(localStorage.getItem('majoUser') || 'null');
 
 async function loadMajo() {
@@ -226,23 +347,26 @@ async function loadMajo() {
   }
   const uid = majoUser.userId;
   const get = (qs) => mpGet('tournaments?' + qs).catch(() => []);
-  const [played, owned, done] = await Promise.all([get(`played=${uid}&status=upcoming`), get(`owner=${uid}&status=upcoming`), get(`played=${uid}&status=completed`)]);
+  const [played, owned, done, live] = await Promise.all([get(`played=${uid}&status=upcoming`), get(`owner=${uid}&status=upcoming`), get(`played=${uid}&status=completed`), get(`played=${uid}&status=started`)]);
   const own = (owned || []).filter((t) => t.ownerId != null && String(t.ownerId) === String(uid));
   const byId = new Map();
   [...(played || []), ...own].forEach((t) => byId.set(t.tournamentId, { ...t, _s: 'soon' }));
   const now = Date.now();
   const future = [...byId.values()].filter((t) => !t.startUtc || new Date(t.startUtc) >= now).sort(byStart(1)).slice(0, 20);
   const past = (done || []).map((t) => ({ ...t, _s: 'done' })).sort(byStart(-1)).slice(0, 5);
-  [majoList, majoPast] = await Promise.all([future, past].map((a) => Promise.all(a.map((t) => loadDetail(t, uid)))));
+  const running = (live || []).map((t) => ({ ...t, _s: 'live' })).sort(byStart(1)).slice(0, 10);
+  [majoList, majoPast, majoLive] = await Promise.all([future, past, running].map((a) => Promise.all(a.map((t) => loadDetail(t, uid)))));
 }
 
 function renderMajo() {
   const el = $('#mList');
   if (!majoUser) { el.innerHTML = '<p class="muted">Lade …</p>'; return; }
-  el.innerHTML = `<h2 class="sep">Geplante Turniere von ${esc(majoUser.name)}</h2>`
-    + (majoList.map(tcard).join('') || '<p class="muted">Keine geplanten Turniere gefunden.</p>')
+  const card = (t) => tcard(t, majoUser.userId);
+  el.innerHTML = (majoLive.length ? `<h2 class="sep">Laufende Turniere von ${esc(majoUser.name)}</h2>` + majoLive.map(card).join('') : '')
+    + `<h2 class="sep">Geplante Turniere von ${esc(majoUser.name)}</h2>`
+    + (majoList.map(card).join('') || '<p class="muted">Keine geplanten Turniere gefunden.</p>')
     + '<h2 class="sep">Letzte 5 Turniere (neueste zuerst)</h2>'
-    + (majoPast.map(tcard).join('') || '<p class="muted">Keine abgeschlossenen Turniere gefunden.</p>');
+    + (majoPast.map(card).join('') || '<p class="muted">Keine abgeschlossenen Turniere gefunden.</p>');
 }
 
 let again = false;
@@ -257,6 +381,7 @@ async function refresh() {
     run(loadMajo().then(renderMajo)),
     run(loadTournaments().then((ok) => ok !== false && renderTournaments())),
   ]);
+  if (cur.modal === 'arenas' && !$('#nRules')) showArenas(cur.tid, cur.sub, cur.who, true);
   $('#status').textContent = errs.length ? '⚠ ' + errs[0] : 'Aktualisiert ' + new Date().toLocaleTimeString('de-DE');
   busy = false;
   if (again) { again = false; refresh(); }
@@ -318,8 +443,10 @@ document.addEventListener('click', (e) => {
   if (ed) { const el = $('#notes'); el.innerHTML = notesHtml(el.dataset.name, true); return; }
   if (e.target.closest('[data-cancel]')) { const el = $('#notes'); el.innerHTML = notesHtml(el.dataset.name); return; }
   if (e.target.closest('[data-save]')) return saveNote($('#notes').dataset.name);
+  const sub = e.target.closest('[data-sub]');
+  if (sub) { cur = { ...cur, sub: sub.dataset.sub }; history.replaceState(cur, ''); return showArenas(cur.tid, cur.sub, cur.who); }
   const tc = e.target.closest('[data-t]');
-  if (tc) return nav({ modal: 'arenas', tid: tc.dataset.t, d: 1 });
+  if (tc) return nav({ modal: 'arenas', tid: tc.dataset.t, who: tc.dataset.who, d: 1 });
   const g = e.target.closest('[data-g]');
   if (g) return nav({ modal: 'game', name: g.dataset.g, tid: cur.modal === 'arenas' ? cur.tid : null, d: cur.modal === 'arenas' ? 2 : 1 });
   const tab = e.target.closest('[data-tab]');

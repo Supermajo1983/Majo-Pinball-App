@@ -34,3 +34,5 @@ textarea{width:100%;box-sizing:border-box;background:#1f2937;color:#e5e7eb;borde
 button.alt{background:#374151;color:#e5e7eb}
 nav{display:flex;flex-wrap:wrap;gap:6px}
 nav button{margin-right:0}
+.me{outline:2px solid #facc15;background:#3b3415}
+.subtabs{margin:8px 0}
