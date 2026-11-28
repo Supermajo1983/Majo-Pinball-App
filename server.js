@@ -14,9 +14,26 @@ const TYPES = {
 };
 const MP_ALLOWED = /^(search|tournaments|tournaments\/\d+|tournaments\/\d+\/(standings|rounds|games)|users\/\d+)$/;
 const cache = new Map();
-const TTL = 4000;
-const STANDINGS_TTL = 15000; // Matchplay: Standings max. alle 15 s abfragen
-const USER_TTL = 6 * 3600 * 1000; // Weltranglistenplatz aendert sich selten, spart viele Abfragen
+// Matchplay erlaubt ca. 60 Abfragen pro Minute. Darum: lange zwischenspeichern, Abfragen
+// nacheinander mit Abstand stellen, bei 429 kurz warten und notfalls die letzte Antwort liefern.
+const GAP = Number(process.env.MATCHPLAY_GAP_MS ?? 1100);
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+function ttlFor(p, body) {
+  if (p.startsWith('users/')) return 6 * 3600e3; // Weltranglistenplatz aendert sich selten
+  if (/^tournaments\/\d+\?/.test(p) || /^tournaments\/\d+$/.test(p)) {
+    if (body.includes('"status":"completed"')) return 24 * 3600e3;
+    return body.includes('"status":"started"') ? 15000 : 5 * 60e3;
+  }
+  if (p.startsWith('tournaments?') || p.startsWith('search')) return 60e3;
+  return 15000; // Standings, Runden, Spiele: Matchplay will max. alle 15 s
+}
+let nextSlot = 0;
+async function slot() {
+  const wait = Math.max(0, nextSlot - Date.now());
+  nextSlot = Math.max(nextSlot, Date.now()) + GAP;
+  if (wait) await pause(wait);
+}
+const inflight = new Map();
 
 // Matchplay verlangt api.matchplay.events; der Pfad-Praefix ist per MATCHPLAY_BASE ueberschreibbar.
 const BASES = process.env.MATCHPLAY_BASE
@@ -24,24 +41,45 @@ const BASES = process.env.MATCHPLAY_BASE
   : ['https://api.matchplay.events/api/', 'https://api.matchplay.events/'];
 let baseIdx = 0;
 
-async function mp(pathAndQuery) {
-  const hit = cache.get(pathAndQuery);
-  const ttl = pathAndQuery.startsWith('users/') ? USER_TTL : pathAndQuery.includes('/standings') ? STANDINGS_TTL : TTL;
-  if (hit && Date.now() - hit.t < ttl) return hit;
+async function fetchMp(pathAndQuery) {
   let entry;
   for (let i = 0; i < BASES.length; i++) {
     const b = (baseIdx + i) % BASES.length;
+    await slot();
     const res = await fetch(BASES[b] + pathAndQuery, {
       headers: { Accept: 'application/json', ...(TOKEN && { Authorization: 'Bearer ' + TOKEN }) },
     });
-    entry = { t: Date.now(), status: res.status, body: await res.text() };
+    entry = { t: Date.now(), status: res.status, body: await res.text(), retryAfter: Number(res.headers.get('retry-after')) || 0 };
     if (res.status !== 404) { baseIdx = b; break; }
   }
-  if (entry.status >= 200 && entry.status < 300) {
-    if (cache.size >= 500) cache.delete(cache.keys().next().value); // aeltesten Eintrag verwerfen
-    cache.set(pathAndQuery, entry);
-  }
   return entry;
+}
+
+async function mp(pathAndQuery) {
+  const hit = cache.get(pathAndQuery);
+  if (hit && Date.now() - hit.t < ttlFor(pathAndQuery, hit.body)) return hit;
+  if (inflight.has(pathAndQuery)) return inflight.get(pathAndQuery); // gleiche Abfrage laeuft schon
+  const run = (async () => {
+    let entry;
+    try {
+      entry = await fetchMp(pathAndQuery);
+      if (entry.status === 429) {
+        nextSlot = Math.max(nextSlot, Date.now() + Math.min(entry.retryAfter * 1000 || 5000, 15000)); // alle bremsen
+        entry = await fetchMp(pathAndQuery);
+      }
+    } catch (e) {
+      if (hit) return hit;
+      throw e;
+    }
+    if (entry.status >= 200 && entry.status < 300) {
+      if (cache.size >= 500) cache.delete(cache.keys().next().value); // aeltesten Eintrag verwerfen
+      cache.set(pathAndQuery, entry);
+      return entry;
+    }
+    return entry.status === 429 && hit ? hit : entry; // lieber etwas aeltere Daten als ein Fehler
+  })();
+  inflight.set(pathAndQuery, run);
+  try { return await run; } finally { inflight.delete(pathAndQuery); }
 }
 
 // --- Gemeinsame Notizen (Rulesheet/Strategie) ---
@@ -116,7 +154,6 @@ const MPU = require('./public/mp-utils.js');
 const H2H_URL = `https://api.github.com/repos/${GH_REPO}/contents/h2h.json`;
 const h2h = new Map(); // userId -> { done: {tid: rec}, live: {tid: rec}, total, building, t }
 let h2hStore = null; // { data: {userId: {tid: rec}}, sha }
-const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const mpData = async (p) => {
   const r = await mp(p);
   if (r.status < 200 || r.status >= 300) throw new Error('Matchplay ' + r.status);
@@ -175,12 +212,12 @@ async function buildH2h(userId) {
     for (const t of done) {
       if (e.done[t.tournamentId]) continue;
       try { e.done[t.tournamentId] = await tournamentH2h(t.tournamentId, userId); added++; } catch { /* naechstes Mal */ }
-      await pause(1500);
+      await pause(4000); // Hintergrund: Platz lassen fuer die Abfragen der App
     }
     const liveRec = {};
     for (const t of live) {
       try { liveRec[t.tournamentId] = await tournamentH2h(t.tournamentId, userId); } catch { /* egal */ }
-      await pause(1500);
+      await pause(4000); // Hintergrund: Platz lassen fuer die Abfragen der App
     }
     e.live = liveRec;
     e.t = Date.now();
