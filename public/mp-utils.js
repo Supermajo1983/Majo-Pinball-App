@@ -67,7 +67,51 @@
     return find(gkey(m[1]), (g) => variant || gnorm(g.maker).includes(tag)) || null;
   }
 
-  const api = { matchUsers, placement, isPlayer, placeClass, matchGame, cleanName, gkey };
+
+  // Schluessel eines Turnier-Spielers fuer den direkten Vergleich: Matchplay-Konto, sonst Name.
+  const pkey = (p) => (uid(p) != null ? 'u:' + uid(p) : 'n:' + norm(p.name));
+
+  // Platz je playerId in einem Spiel. resultPositions ist entweder die Reihenfolge der playerIds
+  // (Sieger zuerst) oder je Spieler die Platzzahl in derselben Reihenfolge wie playerIds.
+  function gamePositions(g) {
+    const ids = (g && g.playerIds) || [];
+    const rp = (g && g.resultPositions) || [];
+    if (!ids.length || !rp.length) return null;
+    const pos = new Map();
+    if (rp.every((x) => ids.includes(x))) rp.forEach((id, i) => pos.set(id, i + 1));
+    else if (rp.length === ids.length) ids.forEach((id, i) => rp[i] != null && pos.set(id, Number(rp[i])));
+    return pos.size ? pos : null;
+  }
+
+  // Bilanz von userId gegen jeden Mitspieler aus den abgeschlossenen Spielen eines Turniers:
+  // { 'u:123': [siege, niederlagen, unentschieden] }
+  function h2hFromGames(games, players, userId) {
+    const out = {};
+    const me = (players || []).find((p) => String(uid(p)) === String(userId));
+    if (!me) return out;
+    const byId = new Map((players || []).map((p) => [p.playerId, p]));
+    for (const g of games || []) {
+      if (g.status && g.status !== 'completed') continue;
+      const pos = gamePositions(g);
+      if (!pos || !pos.has(me.playerId)) continue;
+      for (const [pid, p] of pos) {
+        const other = byId.get(pid);
+        if (pid === me.playerId || !other) continue;
+        const r = (out[pkey(other)] = out[pkey(other)] || [0, 0, 0]);
+        const mine = pos.get(me.playerId);
+        r[mine < p ? 0 : mine > p ? 1 : 2]++;
+      }
+    }
+    return out;
+  }
+
+  // Aktuelle Runde: laufende Runde, sonst die zuletzt angelegte.
+  function currentRound(rounds) {
+    const rs = (rounds || []).slice().sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    return rs.filter((r) => r.status === 'started').pop() || rs.pop() || null;
+  }
+
+  const api = { pkey, gamePositions, h2hFromGames, currentRound, matchUsers, placement, isPlayer, placeClass, matchGame, cleanName, gkey };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.MPU = api;
 })(typeof window !== 'undefined' ? window : globalThis);

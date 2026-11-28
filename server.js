@@ -12,10 +12,11 @@ const TYPES = {
   '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json',
   '.png': 'image/png', '.svg': 'image/svg+xml',
 };
-const MP_ALLOWED = /^(search|tournaments|tournaments\/\d+|tournaments\/\d+\/standings|users\/\d+)$/;
+const MP_ALLOWED = /^(search|tournaments|tournaments\/\d+|tournaments\/\d+\/(standings|rounds|games)|users\/\d+)$/;
 const cache = new Map();
 const TTL = 4000;
 const STANDINGS_TTL = 15000; // Matchplay: Standings max. alle 15 s abfragen
+const USER_TTL = 6 * 3600 * 1000; // Weltranglistenplatz aendert sich selten, spart viele Abfragen
 
 // Matchplay verlangt api.matchplay.events; der Pfad-Praefix ist per MATCHPLAY_BASE ueberschreibbar.
 const BASES = process.env.MATCHPLAY_BASE
@@ -25,7 +26,8 @@ let baseIdx = 0;
 
 async function mp(pathAndQuery) {
   const hit = cache.get(pathAndQuery);
-  if (hit && Date.now() - hit.t < (pathAndQuery.includes('/standings') ? STANDINGS_TTL : TTL)) return hit;
+  const ttl = pathAndQuery.startsWith('users/') ? USER_TTL : pathAndQuery.includes('/standings') ? STANDINGS_TTL : TTL;
+  if (hit && Date.now() - hit.t < ttl) return hit;
   let entry;
   for (let i = 0; i < BASES.length; i++) {
     const b = (baseIdx + i) % BASES.length;
@@ -106,6 +108,101 @@ async function saveNotes(key, note) {
   throw new Error('Speichern fehlgeschlagen (Konflikt)');
 }
 
+
+// --- Direkter Vergleich (Head-to-Head) eines Spielers gegen alle Gegner aus allen seinen Turnieren ---
+// Wird im Hintergrund aufgebaut (gedrosselt wegen Matchplay-Limit), abgeschlossene Turniere aendern
+// sich nicht mehr und werden dauerhaft als h2h.json im Notiz-Branch gespeichert.
+const MPU = require('./public/mp-utils.js');
+const H2H_URL = `https://api.github.com/repos/${GH_REPO}/contents/h2h.json`;
+const h2h = new Map(); // userId -> { done: {tid: rec}, live: {tid: rec}, total, building, t }
+let h2hStore = null; // { data: {userId: {tid: rec}}, sha }
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+const mpData = async (p) => {
+  const r = await mp(p);
+  if (r.status < 200 || r.status >= 300) throw new Error('Matchplay ' + r.status);
+  const j = JSON.parse(r.body);
+  return j.data ?? j;
+};
+
+async function loadH2hStore() {
+  if (h2hStore) return h2hStore;
+  h2hStore = { data: {}, sha: null };
+  if (!GH_TOKEN) return h2hStore;
+  try {
+    const r = await ghFetch(`${H2H_URL}?ref=${GH_BRANCH}`);
+    if (r.ok) { const j = await r.json(); h2hStore = { data: JSON.parse(Buffer.from(j.content, 'base64').toString('utf8') || '{}'), sha: j.sha }; }
+  } catch { /* ohne Speicher weiter */ }
+  return h2hStore;
+}
+
+async function saveH2hStore(userId, done) {
+  const st = await loadH2hStore();
+  st.data[userId] = done;
+  if (!GH_TOKEN) return;
+  await ensureBranch();
+  const r = await ghFetch(H2H_URL, {
+    method: 'PUT',
+    body: JSON.stringify({ message: 'Head-to-Head aktualisiert', branch: GH_BRANCH, sha: st.sha || undefined, content: Buffer.from(JSON.stringify(st.data)).toString('base64') }),
+  });
+  if (r.ok) st.sha = (await r.json()).content.sha;
+  else h2hStore = null; // Konflikt: beim naechsten Mal neu laden
+}
+
+async function tournamentsOf(userId, status) {
+  const all = [];
+  for (let page = 1; page <= 20; page++) {
+    const list = await mpData(`tournaments?played=${userId}&status=${status}&limit=100&page=${page}`);
+    all.push(...(list || []));
+    if (!list || list.length < 100) break;
+  }
+  return all;
+}
+
+async function tournamentH2h(tid, userId) {
+  const [t, games] = await Promise.all([mpData(`tournaments/${tid}?includePlayers=true`), mpData(`tournaments/${tid}/games`)]);
+  return MPU.h2hFromGames(games, t && t.players, userId);
+}
+
+async function buildH2h(userId) {
+  const e = h2h.get(userId);
+  e.building = true;
+  try {
+    const st = await loadH2hStore();
+    e.done = { ...(st.data[userId] || {}), ...e.done };
+    const [done, live] = await Promise.all([tournamentsOf(userId, 'completed'), tournamentsOf(userId, 'started')]);
+    e.total = done.length + live.length;
+    let added = 0;
+    for (const t of done) {
+      if (e.done[t.tournamentId]) continue;
+      try { e.done[t.tournamentId] = await tournamentH2h(t.tournamentId, userId); added++; } catch { /* naechstes Mal */ }
+      await pause(1500);
+    }
+    const liveRec = {};
+    for (const t of live) {
+      try { liveRec[t.tournamentId] = await tournamentH2h(t.tournamentId, userId); } catch { /* egal */ }
+      await pause(1500);
+    }
+    e.live = liveRec;
+    e.t = Date.now();
+    if (added) await saveH2hStore(userId, e.done).catch(() => {});
+  } finally { e.building = false; }
+}
+
+function h2hSummary(userId) {
+  let e = h2h.get(userId);
+  if (!e && h2h.size >= 5) return { error: 'zu viele Spieler' }; // Matchplay-Kontingent schuetzen
+  if (!e) h2h.set(userId, (e = { done: {}, live: {}, total: null, building: false, t: 0 }));
+  if (!e.building && Date.now() - e.t > 5 * 60 * 1000) buildH2h(userId).catch(() => {});
+  const records = {};
+  for (const rec of [...Object.values(e.done), ...Object.values(e.live)]) {
+    for (const [k, [w, l, d]] of Object.entries(rec)) {
+      const r = (records[k] = records[k] || [0, 0, 0]);
+      r[0] += w; r[1] += l; r[2] += d;
+    }
+  }
+  return { ready: e.t > 0, building: e.building, tournaments: Object.keys(e.done).length + Object.keys(e.live).length, total: e.total, records };
+}
+
 const readBody = (req) => new Promise((ok, fail) => {
   let b = '';
   req.on('data', (c) => { b += c; if (b.length > 100000) { fail(new Error('zu gross')); req.destroy(); } });
@@ -144,6 +241,8 @@ async function handleNotes(req, res, url) {
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/api/notes' || url.pathname.startsWith('/api/notes/')) return handleNotes(req, res, url);
+  const hm = url.pathname.match(/^\/api\/h2h\/(\d+)$/);
+  if (hm) return json(res, 200, h2hSummary(hm[1]));
   if (url.pathname.startsWith('/api/mp/')) {
     // Nur die Abfragen durchlassen, die die App braucht (der Token gehoert dem Betreiber).
     if (!MP_ALLOWED.test(url.pathname.slice(8))) return json(res, 403, { error: 'Abfrage nicht erlaubt' });

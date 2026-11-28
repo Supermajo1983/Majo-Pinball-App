@@ -65,13 +65,15 @@ console.log('placeClass ok');
   try {
     await new Promise((ok) => srv.stdout.once('data', ok));
     const base = 'http://localhost:' + port;
-    for (const p of ['users/me', 'tournaments/1/games', 'leagues', 'search/../users']) {
+    for (const p of ['users/me', 'tournaments/1/cards', 'leagues', 'search/../users']) {
       assert.strictEqual((await fetch(base + '/api/mp/' + p)).status, 403, p);
     }
     const post = (key) => fetch(base + '/api/notes/x', { method: 'POST', headers: { 'x-edit-key': key }, body: '{}' }).then((r) => r.status);
     for (let i = 0; i < 10; i++) assert.strictEqual(await post('falsch' + i), 403);
     assert.strictEqual(await post('falsch'), 429, 'nach 10 Fehlversuchen gesperrt');
     assert.strictEqual(await post('test-key'), 429, 'auch richtiges Passwort waehrend der Sperre');
+    const h = await (await fetch(base + '/api/h2h/1')).json();
+    assert.strictEqual(h.ready, false, 'Head-to-Head wird im Hintergrund berechnet');
     console.log('server ok');
   } finally { srv.kill(); }
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -114,4 +116,26 @@ console.log('placeClass ok');
   assert.strictEqual(matchGame(W.KI_RESEARCH, "Guns N' Roses (Data East)").year, 1994);
   assert.strictEqual(matchGame(W.KI_RESEARCH, 'Jurassic Park').year, 2019);
   console.log('alle flipper ok', names.length);
+}
+
+// Direkter Vergleich und aktuelle Runde
+{
+  const { h2hFromGames, gamePositions, currentRound } = require('./public/mp-utils.js');
+  const players = [{ playerId: 1, claimedBy: 100, name: 'Marco' }, { playerId: 2, claimedBy: 200, name: 'Anna' }, { playerId: 3, claimedBy: null, name: 'Gast' }];
+  // resultPositions als Reihenfolge der playerIds (Sieger zuerst) ...
+  assert.deepStrictEqual([...gamePositions({ playerIds: [1, 2, 3], resultPositions: [2, 1, 3] })], [[2, 1], [1, 2], [3, 3]]);
+  // ... oder als Platzzahl je Spieler
+  assert.deepStrictEqual([...gamePositions({ playerIds: [11, 12], resultPositions: [2, 1] })], [[11, 2], [12, 1]]);
+  const games = [
+    { status: 'completed', playerIds: [1, 2], resultPositions: [1, 2] },
+    { status: 'completed', playerIds: [1, 2, 3], resultPositions: [2, 1, 3] },
+    { status: 'started', playerIds: [1, 2], resultPositions: [] },
+    { status: 'completed', playerIds: [2, 3], resultPositions: [2, 3] },
+  ];
+  assert.deepStrictEqual(h2hFromGames(games, players, 100), { 'u:200': [1, 1, 0], 'n:gast': [1, 0, 0] });
+  assert.deepStrictEqual(h2hFromGames(games, players, 999), {});
+  assert.strictEqual(currentRound([{ roundId: 1, index: 0, status: 'completed' }, { roundId: 2, index: 1, status: 'started' }]).roundId, 2);
+  assert.strictEqual(currentRound([{ roundId: 1, index: 0, status: 'completed' }, { roundId: 2, index: 1, status: 'completed' }]).roundId, 2);
+  assert.strictEqual(currentRound([]), null);
+  console.log('h2h ok');
 }
