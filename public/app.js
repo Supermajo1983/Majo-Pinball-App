@@ -135,6 +135,7 @@ const detailCache = new Map(); // abgeschlossene Turniere aendern sich nicht meh
 const mpGet = async (p) => {
   const r = await fetch('/api/mp/' + p, { cache: 'no-store' });
   if (!r.ok) {
+    if (r.status === 429) throw new Error('Matchplay ist gerade ausgelastet, die Daten werden gleich automatisch aktualisiert');
     const hint = r.status === 401 ? ' (Token ungueltig oder fehlt: MATCHPLAY_TOKEN am Server pruefen)' : '';
     throw new Error('Matchplay-Fehler ' + r.status + hint);
   }

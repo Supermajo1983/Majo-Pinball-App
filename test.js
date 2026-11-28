@@ -139,3 +139,24 @@ console.log('placeClass ok');
   assert.strictEqual(currentRound([]), null);
   console.log('h2h ok');
 }
+// Matchplay-Limit: bei 429 kurz warten und erneut fragen, Antworten zwischenspeichern.
+(async () => {
+  const http = require('http');
+  const { spawn } = require('child_process');
+  let calls = 0;
+  const up = http.createServer((req, res) => {
+    calls++;
+    if (calls === 1) { res.writeHead(429, { 'Retry-After': '1' }); return res.end('{}'); }
+    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ data: [{ tournamentId: 1 }] }));
+  }).listen(0);
+  const port = 3990 + Math.floor(Math.random() * 9);
+  const srv = spawn(process.execPath, [__dirname + '/server.js'], { env: { ...process.env, PORT: port, MATCHPLAY_BASE: `http://localhost:${up.address().port}/`, MATCHPLAY_GAP_MS: '10', GITHUB_TOKEN: '' } });
+  try {
+    await new Promise((ok) => srv.stdout.once('data', ok));
+    const get = () => fetch(`http://localhost:${port}/api/mp/tournaments?played=5&status=completed`).then((r) => r.status);
+    assert.deepStrictEqual(await Promise.all([get(), get()]), [200, 200], 'nach 429 erneut versucht, gleiche Abfrage nur einmal');
+    assert.strictEqual(await get(), 200);
+    assert.strictEqual(calls, 2, 'zweiter Abruf kommt aus dem Zwischenspeicher');
+    console.log('rate limit ok');
+  } finally { srv.kill(); up.close(); }
+})().catch((e) => { console.error(e); process.exit(1); });
