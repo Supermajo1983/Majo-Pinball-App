@@ -99,7 +99,7 @@ async function loadNotes() {
 }
 
 // --- Navigation: Zurueck-Taste geht in der App einen Schritt zurueck ---
-let cur = { tab: 'tournaments' };
+let cur = history.state || { tab: 'tournaments' }; // nach Neuladen: vorherigen Bildschirm wiederherstellen
 function applyState(s) {
   cur = s;
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === s.tab));
@@ -152,7 +152,8 @@ async function loadDetail(t, uid = selected && selected.userId) {
       t._s === 'soon' ? null : mpGet(`tournaments/${t.tournamentId}/standings`).catch(() => null),
     ]);
     const full = { ...t, ...d, _s: t._s, _standings: st, _place: uid != null ? window.MPU.placement(st, d && d.players, uid) : null };
-    if (t._s === 'done' && !t._stale) detailCache.set(ck, full);
+    // Ohne Standings (z. B. Matchplay-Limit) nicht merken, sonst fehlt die Platzierung dauerhaft.
+    if (t._s === 'done' && !t._stale && st) detailCache.set(ck, full);
     return full;
   } catch { return t; }
 }
@@ -301,7 +302,7 @@ function roundTab(t, who) {
 
 function standingsTab(t, who) {
   const st = (t._standings || []).slice().sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9));
-  if (!st.length) return '<p class="muted">Keine Abschlusstabelle verfügbar.</p>';
+  if (!st.length) return `<p class="muted">${t._s === 'live' ? 'Noch keine Standings verfügbar.' : 'Keine Abschlusstabelle verfügbar.'}</p>`;
   const byId = new Map((t.players || []).map((p) => [p.playerId, p]));
   return st.map((s) => {
     const p = byId.get(s.playerId) || {};
@@ -320,8 +321,9 @@ function arenasTab(t) {
 function showArenas(id, sub, who, keepScroll) {
   const t = findTour(id, who);
   if (!t) return;
+  const live = t._s === 'live' ? [['standings', 'Standings'], ['games', 'Flipper']] : [['games', 'Flipper']];
   const tabs = t._s === 'done' ? [['games', 'Flipper'], ['standings', 'Standings']]
-    : isMajo(who) ? [['players', 'Player'], ['round', 'aktuelle Runde'], ['games', 'Flipper']] : [];
+    : isMajo(who) ? [['players', 'Player'], ['round', 'aktuelle Runde'], ...live] : t._s === 'live' ? live : [];
   if (!tabs.some(([k]) => k === sub)) sub = tabs.length ? tabs[0][0] : 'games';
   const body = { games: arenasTab, players: playersTab, round: roundTab, standings: standingsTab }[sub](t, who);
   const top = $('#modal').scrollTop;
@@ -468,6 +470,7 @@ if (selected) $('#playerName').value = selected.name;
 
 renderGames();
 renderTournaments();
+applyState(cur);
 refresh();
 setInterval(refresh, 10000); // Auto-Refresh alle 10 s, solange die App sichtbar ist
 document.addEventListener('visibilitychange', refresh);
