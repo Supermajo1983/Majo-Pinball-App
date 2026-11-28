@@ -177,7 +177,7 @@ async function loadTournaments() {
     ...tag(live, 'live').sort(byStart(1)).slice(0, 15),
     ...past.slice(0, completedLimit),
   ];
-  const detailed = await Promise.all(list.map(loadDetail));
+  const detailed = await Promise.all(list.map((t) => loadDetail(t))); // nicht map(loadDetail): sonst wird der Index als Spieler-ID uebergeben
   if (sel !== selected) return false; // Spieler wurde inzwischen gewechselt: altes Ergebnis verwerfen
   tournaments = detailed.filter((t) => window.MPU.isPlayer(t.players, sel.userId));
 }
